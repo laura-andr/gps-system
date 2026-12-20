@@ -3,6 +3,10 @@
 #include <Update.h>
 #include <Wire.h>
 #include <Preferences.h>
+#include <cstring>
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
 
 //define physical pins
 #define RX2 16
@@ -57,24 +61,24 @@ const float INA219_POWER_LSB = 0.003048; // W per bit
 int lowVoltageCounter = 0;               // Replaces python 'low = 0'
 
   // network registration
-const String APN = "fast.t-mobile.com";
+const char *APN = "fast.t-mobile.com";
 
   // socket constants
-const String locHost = "www.botech.com.co";
-const String locPort = "9504";
-const String locChannel = "0";
+const char *locHost = "www.botech.com.co";
+const char *locPort = "9504";
+const char *locChannel = "0";
 
   // ota constants -- must be changed every update
 const int LOCAL_VERSION = 0;
-const String dateLastOTA = "000000";
+const char *dateLastOTA = "000000";
 
   // ota update time
-const String UPDATE_TIME_BEGIN_UTC = "053000.00";
-const String UPDATE_TIME_END_UTC = "070000.00"; //hhmmss.ss change back to 7
+const char *UPDATE_TIME_BEGIN_UTC = "053000.00";
+const char *UPDATE_TIME_END_UTC = "070000.00"; //hhmmss.ss change back to 7
 
   // ota urls https://dl.dropboxusercontent.com/scl/fi/.../<filename>?rlkey=...&st=...&dl=1
-const String version_url = "https://dl.dropboxusercontent.com/scl/fi/r0rhfi73h7iciwrlumrls/version.txt?rlkey=ddjovrejh5wg06vr26z63uvmu&st=9zyuv7eo&dl=1";
-const String firmware_url = "https://dl.dropboxusercontent.com/scl/fi/1x22iaxccj0rqc2e2tuvf/firmware.ino.bin?rlkey=eh8112jyw16821s8k884o9d76&st=u3ulhjbe&dl=1";
+const char *version_url = "https://dl.dropboxusercontent.com/scl/fi/r0rhfi73h7iciwrlumrls/version.txt?rlkey=ddjovrejh5wg06vr26z63uvmu&st=9zyuv7eo&dl=1";
+const char *firmware_url = "https://dl.dropboxusercontent.com/scl/fi/1x22iaxccj0rqc2e2tuvf/firmware.ino.bin?rlkey=eh8112jyw16821s8k884o9d76&st=u3ulhjbe&dl=1";
 
   // gps constant
 const int ACTIVE_GPS_INTERVAL = 10; // tracking interval in seconds
@@ -82,8 +86,18 @@ const int IDLE_GPS_INTERVAL = 30*60;
 RTC_DATA_ATTR int bootCount = 0;
 
   // send old location constants
-const int NMEA_ARRAY_LENGTH = 1500; // number old nmea sentences stored
+const int NMEA_ARRAY_LENGTH = 800; // number old nmea sentences stored (1500 overflowed static DRAM by ~41 KB)
 const int PACKAGE_SIZE = 100; // number old nmea sentences sent at once
+  //  nmea constants
+constexpr size_t NMEA_MAX_LEN       = 83;   // NMEA 0183 standard max 82 chars + '\0'
+constexpr size_t SERIAL_LINE_MAX    = 256;  // Max line length from SIM7670G UART
+constexpr size_t GPS_FIELDS_COUNT   = 18;   // Number of CSV fields in +CGNSSINFO
+constexpr size_t GPS_FIELD_MAX_LEN  = 20;   // Max chars per individual CSV field
+constexpr size_t PAYLOAD_MAX_LEN    = 128;  // Max length for >IU=...,+QGPSGNMEA: ...<\r\n
+
+  // buffer sizes for AT traffic
+constexpr size_t AT_RESP_MAX        = 256;  // Max collected response text for one AT command
+constexpr size_t AT_CMD_MAX         = 320;  // Max length of one AT command (long enough for the dropbox urls)
 
   // threshold values to limit number of old nmea sentences stored
 const int THRESH_DIST = 300; //in meters
@@ -100,16 +114,22 @@ bool networkDown = false;
 
   // device id
 Preferences preferences;
-String DEVICE_ID = "000";
-//String DEVICE_ID = "189";
+const size_t DEVICE_ID_MAX_LEN = 16;
+char DEVICE_ID[DEVICE_ID_MAX_LEN];
 
   // gps global variables
-unsigned long lastLocUpdate;
-unsigned long gpsStartTime;
-String gpsData;
-String gpsFields[18];
-String nmeaSentence;
-String nmeaArray[NMEA_ARRAY_LENGTH];
+unsigned long lastLocUpdate = 0;
+unsigned long gpsStartTime = 0;
+
+char gpsData[SERIAL_LINE_MAX];
+size_t gpsDataLen = 0;
+
+char gpsFields[GPS_FIELDS_COUNT][GPS_FIELD_MAX_LEN];
+char nmeaSentence[NMEA_MAX_LEN];
+size_t nmeaLen = 0;
+
+char nmeaArray[NMEA_ARRAY_LENGTH][NMEA_MAX_LEN];
+uint8_t nmeaArrayLens[NMEA_ARRAY_LENGTH]; // Parallel length tracking for O(1) lookups (max 82 fits in a byte)
 int nmeaIndex = 0;
 
   // ota global variables
@@ -121,40 +141,38 @@ int firmwareSize = 0;
 const int ERROR_ARRAY_LENGTH = 100;
 Error errorLog[ERROR_ARRAY_LENGTH];
 int errorIndex = 0;
-String dateErrorLogSent = "000000";
+char dateErrorLogSent[8] = "000000";
 
 // function headers
 void stop();
 void addError(int code);
+void sendErrorLog();
 void getDeviceID();
-void setDeviceID(String newID);
-String getTime();
-String getDate();
-uint16_t convertHhmmssToMinutes(String utcStr);
+void setDeviceID(const char* newID);
+size_t getTime(char *outBuf);
+size_t getDate(char *outBuf);
+uint16_t convertHhmmssToMinutes(char *utc, size_t len);
 void setupPDP();
 void setupSSL();
 void startSocket();
 bool ATNETOPEN();
 bool ATNETCLOSE();
-bool ATCIPOPEN(String host, String port, String channel);
-String sendAT(String msg, unsigned long timeout);
-bool sendATincludes(String msg, String inclusion, unsigned long timeout);
-String sendATHTTPREAD(String numBytesToRead, unsigned long timeout);
-void waitForResponse();
-long httpGET(String url);
-int checkVersion();
+bool ATCIPOPEN(const char* host, const char* port, const char* channel);
+size_t sendAT(const char* msg, char* respBuf, size_t respSize, unsigned long timeout);
+size_t sendAT(const char* msg, unsigned long timeout); // convenience overload: response not needed
+bool sendATincludes(const char* msg, const char* inclusion, unsigned long timeout);
+size_t sendATHTTPREAD(int numBytesToRead, char* payloadBuf, size_t payloadMax, unsigned long timeout);
+long httpGET(const char* url);
 void downloadNewVersion();
 void setupGPS();
 void fixLocation();
 bool getGPS();
 void buildNmea();
-String ddToDegMin(String dd_str, bool isLatitude);
-double calculateFlatDistance(double lat1, double lon1, double lat2, double lon2);
-double distanceMeters(double lat1_dm, double lon1_dm, double lat2_dm, double lon2_dm);
-int csvToArray(String data, char separator, String* arrayOut, int maxItems);
-String addChecksum(String sentence);
+void ddToDegMin(const char* ddStr, bool isLat, char* outBuf, size_t outSize);
+int csvToArray(const char* data, char separator, char arrayOut[][GPS_FIELD_MAX_LEN], int maxItems);
+size_t appendChecksum(char* sentence, size_t currentLen, size_t maxLen);
 void addNmeaToArray();
-bool CIPSEND(String payload, String channel);
+bool CIPSEND(const char* payload, size_t payloadLen, const char* channel);
 void sendNmeaSentence();
 void sendOldNmeaToSocket();
 void INA219_writeRegister(uint8_t reg, uint16_t value);
@@ -166,19 +184,30 @@ float INA219_getCurrent_mA();
 float INA219_getPower_W();
 void checkPowerStatus();
 bool isActive();
+// added prototypes
+size_t trimLine(char* s);
+void copyField(char* dst, const char* src, size_t len);
+size_t addChecksum(const char* sentence, char* out, size_t outSize);
+bool parseHttpAction(const char* resp, int* status, long* len);
+void waitForResponse();
+void recoverNetwork();
+int checkVersion();
+double calculateFlatDistance(double lat1, double lon1, double lat2, double lon2);
+double distanceMeters(double lat1_dm, double lon1_dm, double lat2_dm, double lon2_dm);
 
 
 
 void setup() {
   delay(3000);
   Serial.begin(115200);
+  Serial2.setRxBufferSize(4096); // default 256 bytes is too small for 1KB HTTPREAD chunks (must be before begin)
   Serial2.begin(115200, SERIAL_8N1, RX2, TX2);
   Wire.begin(I2C_SDA, I2C_SCL);
   Wire.setTimeOut(50);
   setupINA219();
   
   delay(1000);
-  
+
   setDeviceID("189"); // DO THIS ONE TIME PER ESP 32 AND DELETE
   getDeviceID();
   
@@ -217,14 +246,16 @@ void loop() {
       if(getGPS()){
         sendNmeaSentence();
       }
-      String curTime = getTime();
-      if (curTime >= UPDATE_TIME_BEGIN_UTC && curTime <= UPDATE_TIME_END_UTC) {
-        String curDate = getDate();
-        if (dateErrorLogSent != curDate){
+      char curTime[7];
+      getTime(curTime);
+      if (strcmp(curTime, UPDATE_TIME_BEGIN_UTC) >= 0 && strcmp(curTime, UPDATE_TIME_END_UTC) <= 0) {
+        char curDate[7];
+        getDate(curDate);
+        if (strcmp(dateErrorLogSent, curDate) != 0){
           Serial.println("SENDING ERROR LOG");
           sendErrorLog();
         }
-        if (dateLastOTA != curDate) {
+        if (strcmp(dateLastOTA, curDate) != 0) {
           downloadNewVersion();
         }
       }
@@ -236,6 +267,7 @@ void loop() {
         bootCount = 0;
         addError(ERR_SLEEP);
         failed = true;
+        break;
       }
       yield();
       count++;
@@ -250,14 +282,18 @@ void loop() {
 //helper functions
 void stop() {
   for (int i = 0; i < errorIndex; i++) {
-    Serial.println(String(errorLog[i].time) + " " + String(errorLog[i].code));
+    Serial.printf("%u %u\n", (unsigned)errorLog[i].time, (unsigned)errorLog[i].code);
   }
   ESP.restart();
 }
 
 void addError(int code) {
   if (errorIndex < ERROR_ARRAY_LENGTH) {
-    Error error = {code, convertHhmmssToMinutes(getTime())};
+    char time[7];
+    size_t len = getTime(time);
+    Error error;
+    error.code = (uint16_t)code;
+    error.time = convertHhmmssToMinutes(time, len);
     errorLog[errorIndex++] = error;
   }
 }
@@ -265,93 +301,105 @@ void addError(int code) {
 void sendErrorLog(){
   //send with format [{time, code}, {time, code}...]
   startSocket();
-  String json = "[";
+
+  static char payload[ERROR_ARRAY_LENGTH * 14 + 32];
+  size_t len = snprintf(payload, sizeof(payload), ">EL=%s,[", DEVICE_ID);
+  size_t headerLen = len;
+
   for (int i = 0; i < errorIndex; i++) {
-    Serial.println("ERROR: "+String(errorLog[i].time) + " " + String(errorLog[i].code));
-    if (errorLog[i].time != 0 && errorLog[i].code != 0) {
-      json += "{" + String(errorLog[i].time) + "," + String(errorLog[i].code) + "},";
+    Serial.printf("ERROR: %u %u\n", (unsigned)errorLog[i].time, (unsigned)errorLog[i].code);
+    if (errorLog[i].code != 0) {
+      len += snprintf(payload + len, sizeof(payload) - len, "%s{%u,%u}",
+                      (len > headerLen) ? "," : "",
+                      (unsigned)errorLog[i].time, (unsigned)errorLog[i].code);
     }
   }
+  len += snprintf(payload + len, sizeof(payload) - len, "]<\r\n");
 
-  if (json.endsWith(",")) {
-    json.remove(json.length() - 1);
-  }
-  json += "]";
-
-  String payload = ">EL=" + DEVICE_ID + "," + json + "<\r\n";
-
-  if (CIPSEND(payload, locChannel)) {    
-    dateErrorLogSent = getDate();
-    for (int i = 0; i < errorIndex; i++) {
-      nmeaArray[i] = ""; 
-    }
-
-    int writeIndex = 0;
-    for (int i = 0; i < errorIndex; i++) {
-      if (errorLog[i].time != 0 && errorLog[i].code != 0) {
-        if (writeIndex != i) {
-          errorLog[writeIndex] = errorLog[i];
-          errorLog[i].time = 0; 
-          errorLog[i].code = 0; 
-        }
-        writeIndex++;
-      }
-    }    
-    errorIndex = writeIndex;
+  if (CIPSEND(payload, len, locChannel)) {    
+    getDate(dateErrorLogSent);
+    errorIndex = 0; // whole log was sent
   }
 }
 
 void getDeviceID() {
-  preferences.begin("storage", true);  
-  DEVICE_ID = preferences.getString("dev_id", "UNASSIGNED");
+  memset(DEVICE_ID, 0, DEVICE_ID_MAX_LEN);
+  preferences.begin("storage", true);
+  preferences.getBytes("device_id", DEVICE_ID, DEVICE_ID_MAX_LEN - 1);
   
   preferences.end();
 }
 
-void setDeviceID(String newID) {
-  newID.trim();   
-  getDeviceID();
-  String currentID = DEVICE_ID;
-  
-  if (currentID == newID) {
-    Serial.println("[SYSTEM] Device ID is already set to this value. Skipping write.");
+void setDeviceID(const char *newID) {
+  if (strlen(newID) >= DEVICE_ID_MAX_LEN) {
+    Serial.println("[ERROR] Device ID too long.");
     return;
   }
-  preferences.begin("storage", false);  
-  preferences.putString("dev_id", newID);
+  getDeviceID();
   
-  preferences.end();
-  
-  Serial.print("[SUCCESS] New Device ID written to flash: ");
-  Serial.println(newID);
-}
+  if (strcmp(DEVICE_ID, newID) != 0) {
+    preferences.begin("storage", false);  
+    preferences.putBytes("device_id", newID, strlen(newID)+1);
+    
+    preferences.end();
+    
+    Serial.print("[SUCCESS] New Device ID written to flash: ");
+    Serial.println(newID);
+    return;
+  }
 
-String getTime() {
+  Serial.println("[SYSTEM] Device ID is already set to this value. Skipping write.");
+}
+// outBuf[7]
+size_t getTime(char *outBuf) {
   if (getGPS()) {
-    if (gpsFields[10].length() >= 6) {
-      return gpsFields[10].substring(0, 6); 
+    if (strlen(gpsFields[10]) >= 6) {
+      return snprintf(outBuf, 7, "%s", gpsFields[10]);
     }
   }
-  return "000000";
+  const char *def = "000000";
+  return (size_t) snprintf(outBuf, 7, "%s", def);
 }
-
-String getDate() {
+// outBuf[7]  (ddmmyy)
+size_t getDate(char *outBuf) {
   if(getGPS()){
-    if (gpsFields[9].length() >= 2) {
-      return gpsFields[9].substring(0, 2);
+    if (strlen(gpsFields[9]) >= 6) {
+      return (size_t) snprintf(outBuf, 7, "%s", gpsFields[9]);
     }
   }
-  return "00";
+  const char *def = "000000";
+  return (size_t) snprintf(outBuf, 7, "%s", def);
 }
 
 //minutes since midnight utc
-uint16_t convertHhmmssToMinutes(String utcStr) {
-  utcStr = utcStr.substring(0, 7);
-  int hours = utcStr.substring(0, 2).toInt();
-  int minutes = utcStr.substring(2, 4).toInt();
+//utcStr[8]
+uint16_t convertHhmmssToMinutes(char *utc, size_t len) {
+  if (len < 4 || utc == NULL) {
+    return 0;
+  }
+  char hoursBuf[3];
+  snprintf(hoursBuf, 3, "%s", utc);
+  int hours = strtoul(hoursBuf, NULL, 10);
+
+  char minutesBuf[3];
+  snprintf(minutesBuf, 3, "%s", &utc[2]);
+  int minutes = strtoul(minutesBuf, NULL, 10);
   
-  return (hours * 60) + minutes;
+  return (uint16_t) ((hours * 60) + minutes);
 }
+
+// strips leading/trailing whitespace in place, returns new length (replaces String::trim)
+size_t trimLine(char* s) {
+  size_t start = 0;
+  while (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') start++;
+  size_t len = strlen(s + start);
+  if (start > 0) memmove(s, s + start, len + 1);
+  while (len > 0 && (s[len-1] == ' ' || s[len-1] == '\t' || s[len-1] == '\r' || s[len-1] == '\n')) {
+    s[--len] = '\0';
+  }
+  return len;
+}
+
 // --- Network / AT helpers ---
 
 void setupPDP(){
@@ -362,7 +410,7 @@ void setupPDP(){
     sendAT("AT+COPS=0", TO_CELL); 
     
     unsigned long regStart = millis();
-    bool recovered = false;
+    recovered = false;
     
     while (millis() - regStart < 15000) {
       if (sendATincludes("AT+CEREG?", ",1", TO_CELL) || sendATincludes("AT+CEREG?", ",5", TO_CELL)) {
@@ -381,7 +429,8 @@ void setupPDP(){
 
   sendAT("AT+CGACT=0,1", TO_CELL);
 
-  String cmd = "AT+CGDCONT=1,\"IPV4V6\",\"" + APN + "\"";
+  char cmd[AT_CMD_MAX];
+  snprintf(cmd, sizeof(cmd), "AT+CGDCONT=1,\"IPV4V6\",\"%s\"", APN);
   if (sendATincludes(cmd, "ERROR", TO_CELL)){    
     addError(ERR_NET_APN);
     stop();
@@ -401,8 +450,9 @@ void setupPDP(){
     }
   }
 
-  String ipResponse = sendAT("AT+CGPADDR=1", TO_LOCAL);
-  if (!(ipResponse.indexOf("+CGPADDR:") != -1 &&  ipResponse.indexOf("\"\"") == -1 && ipResponse.indexOf("ERROR") == -1)) {
+  char ipResponse[AT_RESP_MAX];
+  sendAT("AT+CGPADDR=1", ipResponse, sizeof(ipResponse), TO_LOCAL);
+  if (!(strstr(ipResponse, "+CGPADDR:") != nullptr && strstr(ipResponse, "\"\"") == nullptr && strstr(ipResponse, "ERROR") == nullptr)) {
    addError(ERR_NET_IP);
    stop();
   }
@@ -426,15 +476,16 @@ void recoverNetwork(){
   delay(100);
   ATNETCLOSE();
   delay(1500);
-  String response = sendAT("AT+CEREG?", TO_LOCAL);
-  if (response.indexOf(",1") != -1 || response.indexOf(",5") != -1){
+  char response[AT_RESP_MAX];
+  sendAT("AT+CEREG?", response, sizeof(response), TO_LOCAL);
+  if (strstr(response, ",1") != nullptr || strstr(response, ",5") != nullptr){
     Serial.println("[NET] Cell connection recovered");
     if (ATNETOPEN()) {
       networkDown = false; 
       Serial.println("[NET] Stack re-opened successfully.");
     }
   }
-  if (response.indexOf(",0")!=-1){
+  if (strstr(response, ",0") != nullptr){
     sendAT("AT+CFUN=1", TO_LOCAL);
   }
 }
@@ -455,7 +506,8 @@ bool ATNETOPEN() {
   unsigned long timeout = TO_CELL;
   for (int tries = 0; tries<4; tries++) {
     bool retry = false;
-    String curLine = "";
+    char curLine[SERIAL_LINE_MAX];
+    size_t lineLen = 0;
 
     Serial2.println("AT+NETOPEN");
 
@@ -465,24 +517,24 @@ bool ATNETOPEN() {
         char c = Serial2.read();
         Serial.write(c);
         if (c == '\n') {
-          curLine.trim();
-          if (curLine.length() > 0) {
-            if (curLine.indexOf("+NETOPEN:")!=-1){
-              if(curLine.indexOf("+NETOPEN: 0")!=-1){
+          curLine[lineLen] = '\0';
+          if (trimLine(curLine) > 0) {
+            if (strstr(curLine, "+NETOPEN:") != nullptr){
+              if(strstr(curLine, "+NETOPEN: 0") != nullptr){
                 return true;
               }
               retry = true;
               break;
             }
-            if (curLine.indexOf("ERROR")!=-1){
+            if (strstr(curLine, "ERROR") != nullptr){
               retry = true;
               break;
             }
           }
-          curLine = "";
+          lineLen = 0;
         }
         else if (c != '\r') {
-          curLine += c;
+          if (lineLen < sizeof(curLine) - 1) curLine[lineLen++] = c;
         }
       }
       yield();
@@ -504,7 +556,8 @@ bool ATNETCLOSE() {
     }
 
     bool retry = false;
-    String curLine = "";
+    char curLine[SERIAL_LINE_MAX];
+    size_t lineLen = 0;
     Serial2.println("AT+NETCLOSE");
 
     unsigned long start = millis();
@@ -513,20 +566,20 @@ bool ATNETCLOSE() {
         char c = Serial2.read();
         Serial.write(c);
         if (c == '\n') {
-          curLine.trim();
-          if (curLine.length() > 0) {
-            if (curLine.indexOf("OK")!=-1 || curLine.indexOf("+NETCLOSE: 2")!=-1 || curLine.indexOf("+NETCLOSE: 0")!=-1){
+          curLine[lineLen] = '\0';
+          if (trimLine(curLine) > 0) {
+            if (strstr(curLine, "OK") != nullptr || strstr(curLine, "+NETCLOSE: 2") != nullptr || strstr(curLine, "+NETCLOSE: 0") != nullptr){
               return true;
             }
-            if (curLine.indexOf("ERROR")!=-1){
+            if (strstr(curLine, "ERROR") != nullptr){
               retry = true;
               break;
             }
           }
-          curLine = "";
+          lineLen = 0;
         }
         else if (c != '\r') {
-          curLine += c;
+          if (lineLen < sizeof(curLine) - 1) curLine[lineLen++] = c;
         }
       }
       yield();
@@ -540,17 +593,27 @@ bool ATNETCLOSE() {
   return false;
 }
 
-bool ATCIPOPEN(String host, String port, String channel){
+bool ATCIPOPEN(const char* host, const char* port, const char* channel){
   unsigned long timeout = TO_SOCKET;
+
+  char openOk0[24];
+  char openOk4[24];
+  char closeCmd[32];
+  char cmd[AT_CMD_MAX];
+  snprintf(openOk0, sizeof(openOk0), "+CIPOPEN: %s,0", channel);
+  snprintf(openOk4, sizeof(openOk4), "+CIPOPEN: %s,4", channel);
+  snprintf(closeCmd, sizeof(closeCmd), "AT+CIPCLOSE=%s", channel);
+  snprintf(cmd, sizeof(cmd), "AT+CIPOPEN=%s,\"TCP\",\"%s\",%s", channel, host, port);
+
   for (int tries = 0; tries<4; tries++) {
     while(Serial2.available()){
       Serial.write(Serial2.read());
     }
 
     bool retry = false;
-    String curLine = "";
+    char curLine[SERIAL_LINE_MAX];
+    size_t lineLen = 0;
 
-    String cmd = "AT+CIPOPEN=" + channel + ",\"TCP\",\"" + host + "\"," + port;
     Serial2.println(cmd);
 
     unsigned long start = millis();
@@ -559,24 +622,24 @@ bool ATCIPOPEN(String host, String port, String channel){
         char c = Serial2.read();
         Serial.write(c);
         if (c == '\n') {
-          curLine.trim();
-          if (curLine.length() > 0) {
-            if (curLine.indexOf("+CIPOPEN:")!=-1){
-              if(curLine.indexOf("+CIPOPEN: " + channel + ",0")!=-1 || curLine.indexOf("+CIPOPEN: " + channel + ",4")!=-1){
+          curLine[lineLen] = '\0';
+          if (trimLine(curLine) > 0) {
+            if (strstr(curLine, "+CIPOPEN:") != nullptr){
+              if(strstr(curLine, openOk0) != nullptr || strstr(curLine, openOk4) != nullptr){
                 return true;
               }
               retry = true;
               break;
             }
-            if (curLine.indexOf("ERROR")!=-1){
+            if (strstr(curLine, "ERROR") != nullptr){
               retry = true;
               break;
             }
           }
-          curLine = "";
+          lineLen = 0;
         }
         else if (c != '\r') {
-          curLine += c;
+          if (lineLen < sizeof(curLine) - 1) curLine[lineLen++] = c;
         }
       }
       yield();
@@ -584,21 +647,25 @@ bool ATCIPOPEN(String host, String port, String channel){
       waitForResponse();
     }
     addError(ERR_INIT_SOCKET_CONNECTION);
-    sendAT("AT+CIPCLOSE=" + channel, TO_LOCAL);
+    sendAT(closeCmd, TO_LOCAL);
     delay(500);
   }
   addError(ERR_AT_FAILURE);
   return false;
 }
 
-String sendAT(String msg, unsigned long timeout) {
+// Sends msg, collects the (trimmed, newline separated) response lines into respBuf (may be nullptr).
+// Returns the length of the response text.
+size_t sendAT(const char* msg, char* respBuf, size_t respSize, unsigned long timeout) {
   int numTries = 0;
   while (numTries < 4) {
     while (Serial2.available() > 0) {
       Serial2.read(); 
     }
-    String out = "";
-    String curLine = "";
+    size_t outLen = 0;
+    if (respBuf != nullptr && respSize > 0) respBuf[0] = '\0';
+    char curLine[SERIAL_LINE_MAX];
+    size_t lineLen = 0;
     Serial2.println(msg);
     unsigned long start = millis();
     while (millis() - start < timeout/3) {
@@ -606,16 +673,19 @@ String sendAT(String msg, unsigned long timeout) {
         char c = Serial2.read();
         Serial.write(c);
         if (c == '\n') {
-          curLine.trim();
-          if (curLine.length() > 0) {
-            out += curLine + "\n";
-            if (curLine.indexOf("OK") != -1) return out;
-            if (curLine.indexOf("ERROR") != -1) return out;
+          curLine[lineLen] = '\0';
+          if (trimLine(curLine) > 0) {
+            if (respBuf != nullptr && respSize > 0) {
+              outLen += snprintf(respBuf + outLen, respSize - outLen, "%s\n", curLine);
+              if (outLen >= respSize) outLen = respSize - 1;
+            }
+            if (strstr(curLine, "OK") != nullptr) return outLen;
+            if (strstr(curLine, "ERROR") != nullptr) return outLen;
           }
-          curLine = "";
+          lineLen = 0;
         }
         else if (c != '\r') {
-          curLine += c;
+          if (lineLen < sizeof(curLine) - 1) curLine[lineLen++] = c;
         }
       }
       yield();
@@ -624,26 +694,39 @@ String sendAT(String msg, unsigned long timeout) {
     numTries++;
   }
   addError(ERR_AT_TIMEOUT);
-  return "ERROR_TIMEOUT";
+  if (respBuf != nullptr && respSize > 0) {
+    return snprintf(respBuf, respSize, "ERROR_TIMEOUT");
+  }
+  return 0;
 }
 
-bool sendATincludes(String msg, String inclusion, unsigned long timeout){
-  String response = sendAT(msg, timeout);
-  return response.indexOf(inclusion) != -1;
+size_t sendAT(const char* msg, unsigned long timeout) {
+  return sendAT(msg, nullptr, 0, timeout);
 }
 
+bool sendATincludes(const char* msg, const char* inclusion, unsigned long timeout){
+  char response[AT_RESP_MAX];
+  sendAT(msg, response, sizeof(response), timeout);
+  return strstr(response, inclusion) != nullptr;
+}
 
-String sendATHTTPREAD(String numBytesToRead, unsigned long timeout) {
+// Reads numBytesToRead bytes of the http body into payloadBuf (null terminated, binary safe).
+// Returns number of bytes stored (0 on failure).
+size_t sendATHTTPREAD(int numBytesToRead, char* payloadBuf, size_t payloadMax, unsigned long timeout) {
+  if (payloadBuf == nullptr || payloadMax == 0) return 0;
+  payloadBuf[0] = '\0';
+
   while (Serial2.available() > 0) {
       Serial.write(Serial2.read());
   }
-  Serial2.println("AT+HTTPREAD=0,"+numBytesToRead);
+  Serial2.print("AT+HTTPREAD=0,");
+  Serial2.println(numBytesToRead);
   
   unsigned long start = millis();
-  String curLine = "";
+  char curLine[SERIAL_LINE_MAX];
+  size_t lineLen = 0;
   bool headerFound = false;
   int dataLen = -1;
-  String payload = "";
   int bytesCollected = 0;
 
   while (millis() - start < timeout) {
@@ -653,39 +736,41 @@ String sendATHTTPREAD(String numBytesToRead, unsigned long timeout) {
 
       if (!headerFound) {
         if (c == '\n') {
-          curLine.trim();
-          if (curLine.length() > 0) {
-            if (curLine.indexOf("ERROR") != -1) {
-              return ""; 
+          curLine[lineLen] = '\0';
+          if (trimLine(curLine) > 0) {
+            if (strstr(curLine, "ERROR") != nullptr) {
+              return 0; 
             }
-            int idx = curLine.indexOf("+HTTPREAD:");
-            if (idx != -1) {
-              String lenStr = curLine.substring(idx + 10);
-              lenStr.trim();
-              dataLen = lenStr.toInt();
+            char* tag = strstr(curLine, "+HTTPREAD:");
+            if (tag != nullptr) {
+              char* p = tag + 10;
+              while (*p == ' ') p++;
+              if (strncmp(p, "DATA,", 5) == 0) p += 5; // some firmwares send "+HTTPREAD: DATA,<len>"
+              dataLen = atoi(p);
               headerFound = true;
-              if (dataLen <= 0) return "";
+              if (dataLen <= 0) return 0;
             }
           }
-          curLine = "";
+          lineLen = 0;
         } else if (c != '\r') {
-          curLine += c;
+          if (lineLen < sizeof(curLine) - 1) curLine[lineLen++] = c;
         }
       } else {
-        payload += c;
+        if ((size_t)bytesCollected < payloadMax - 1) {
+          payloadBuf[bytesCollected] = c;
+        }
         bytesCollected++;
         if (bytesCollected >= dataLen) {
-          if (payload.length() > dataLen) {
-            return payload.substring(0, dataLen);
-          }
-          return payload;
+          size_t stored = ((size_t)bytesCollected < payloadMax - 1) ? (size_t)bytesCollected : payloadMax - 1;
+          payloadBuf[stored] = '\0';
+          return stored;
         }
       }
     }
     yield();
   }
 
-  return "";
+  return 0;
 }
 
 void waitForResponse(){
@@ -698,9 +783,17 @@ void waitForResponse(){
   }
 }
 
+// parses "+HTTPACTION: <method>,<status>,<len>"
+bool parseHttpAction(const char* resp, int* status, long* len) {
+  const char* p = strstr(resp, "+HTTPACTION:");
+  if (p == nullptr) return false;
+  return sscanf(p, "+HTTPACTION: %*d,%d,%ld", status, len) == 2;
+}
+
 // --- HTTP/OTA helpers ---
-long httpGET(String url) {
+long httpGET(const char* url) {
   int tries = 0;
+  char cmd[AT_CMD_MAX];
 
   while (tries < 3){
     sendAT("AT+HTTPTERM", TO_CELL); 
@@ -713,7 +806,8 @@ long httpGET(String url) {
       continue;
     } 
     
-    if (!sendATincludes("AT+HTTPPARA=\"URL\",\"" + url + "\"", "OK", TO_CELL)){
+    snprintf(cmd, sizeof(cmd), "AT+HTTPPARA=\"URL\",\"%s\"", url);
+    if (!sendATincludes(cmd, "OK", TO_CELL)){
       addError(ERR_HTTP_GET_FAILURE);
       sendAT("AT+HTTPTERM", TO_CELL);
       tries++;
@@ -723,7 +817,9 @@ long httpGET(String url) {
     
     Serial2.println("AT+HTTPACTION=0");
     
-    String actionResponse = "";
+    char actionResponse[192];
+    size_t actionLen = 0;
+    actionResponse[0] = '\0';
     unsigned long actionStart = millis();
     bool foundActionNotification = false;
     
@@ -731,9 +827,12 @@ long httpGET(String url) {
       while (Serial2.available() > 0) {
         char c = Serial2.read();
         Serial.write(c); 
-        actionResponse += c;
+        if (actionLen < sizeof(actionResponse) - 1) {
+          actionResponse[actionLen++] = c;
+          actionResponse[actionLen] = '\0';
+        }
         
-        if (actionResponse.indexOf("+HTTPACTION:") != -1 && actionResponse.endsWith("\n")) {
+        if (c == '\n' && strstr(actionResponse, "+HTTPACTION:") != nullptr) {
           foundActionNotification = true;
           break;
         }
@@ -742,21 +841,15 @@ long httpGET(String url) {
       yield();
     }
     
-    Serial.println("FULL ACTION RESP: [" + actionResponse + "]");
+    Serial.printf("FULL ACTION RESP: [%s]\n", actionResponse);
 
-    int actionIdx = actionResponse.indexOf("+HTTPACTION:");
-    if (actionIdx != -1) {
-      int firstComma = actionResponse.indexOf(",", actionIdx);
-      int secondComma = actionResponse.indexOf(",", firstComma + 1);
-      String status = actionResponse.substring(firstComma + 1, secondComma);
-      status.trim();
-      
-      if (status == "200") {
-        String sizeStr = actionResponse.substring(secondComma + 1);
-        sizeStr.trim();
-        return sizeStr.toInt(); 
+    int status = 0;
+    long dataLen = 0;
+    if (parseHttpAction(actionResponse, &status, &dataLen)) {
+      if (status == 200) {
+        return dataLen; 
       } else {
-        Serial.printf("\nDropbox Connection Rejected. Error Code: %s\n", status.c_str());
+        Serial.printf("\nDropbox Connection Rejected. Error Code: %d\n", status);
       }
     }
     
@@ -780,18 +873,18 @@ int checkVersion() {
   
   int tries = 0;
   while (tries < 3) {
-    String response = sendATHTTPREAD(String(metadataFileSize), TO_CELL);
-    Serial.println("READRESPONSE"+response);
+    char response[64];
+    sendATHTTPREAD((int)metadataFileSize, response, sizeof(response), TO_CELL);
+    Serial.printf("READRESPONSE%s\n", response);
 
-    int newlineIdx = response.indexOf("\n");
-    if (newlineIdx != -1) {
-      String verStr = response.substring(0, newlineIdx);
-      String sizeStr = response.substring(newlineIdx + 1);
-      verStr.trim();
-      sizeStr.trim();
+    char* newline = strchr(response, '\n');
+    if (newline != nullptr) {
+      *newline = '\0';
+      const char* verStr = response;
+      const char* sizeStr = newline + 1;
       
-      serverVersion = verStr.toInt();
-      firmwareSize = sizeStr.toInt();
+      serverVersion = atoi(verStr);
+      firmwareSize = atoi(sizeStr);
       
       Serial.printf("[SUCCESS] Metadata Sync -> Target Version: %d | Expected Size: %ld bytes\n", serverVersion, firmwareSize);
       return serverVersion;
@@ -809,6 +902,10 @@ void downloadNewVersion() {
     Serial.println("Error: Valid firmware size not found. Aborting.");
     return;
   }
+  if (serverVersion <= LOCAL_VERSION) {
+    Serial.println("Firmware is up to date. Skipping OTA.");
+    return;
+  }
 
   if (!Update.begin(firmwareSize)) {
     Serial.printf("CRITICAL ERROR: File size (%ld bytes) exceeds available space!\n", firmwareSize);
@@ -818,13 +915,16 @@ void downloadNewVersion() {
   long currentPosition = 0;
   const int chunkSize = 1024; 
   bool downloadComplete = false;
+  static char payload[chunkSize + 1];
+  char cmd[AT_CMD_MAX];
 
   while (currentPosition < firmwareSize && !downloadComplete) {
     sendAT("AT+HTTPTERM", TO_CELL);
     delay(100);
     sendAT("AT+HTTPINIT", TO_CELL);
     delay(100);
-    sendAT("AT+HTTPPARA=\"URL\",\"" + firmware_url + "\"", TO_CELL);
+    snprintf(cmd, sizeof(cmd), "AT+HTTPPARA=\"URL\",\"%s\"", firmware_url);
+    sendAT(cmd, TO_CELL);
 
     long endPosition = currentPosition + chunkSize - 1;
     if (endPosition >= firmwareSize) {
@@ -832,38 +932,34 @@ void downloadNewVersion() {
     }
     long targetBytesThisChunk = (endPosition - currentPosition) + 1;
     
-    String rangeHeader = "Range: bytes=" + String(currentPosition) + "-" + String(endPosition);
-    sendAT("AT+HTTPPARA=\"USERDATA\",\"" + rangeHeader + "\"", TO_CELL);
+    snprintf(cmd, sizeof(cmd), "AT+HTTPPARA=\"USERDATA\",\"Range: bytes=%ld-%ld\"", currentPosition, endPosition);
+    sendAT(cmd, TO_CELL);
 
     Serial2.println("AT+HTTPACTION=0");
     
-    String actionResponse = "";
+    char actionResponse[192];
+    size_t actionLen = 0;
+    actionResponse[0] = '\0';
     unsigned long actionStart = millis();
-    int receivedBytes = 0;
+    long receivedBytes = 0;
     while (millis() - actionStart < 20000) {
       while (Serial2.available() > 0) {
         char c = Serial2.read();
         Serial.write(c);
-        actionResponse += c;
-        if (actionResponse.indexOf("+HTTPACTION:") != -1 && actionResponse.endsWith("\n")) break;
+        if (actionLen < sizeof(actionResponse) - 1) {
+          actionResponse[actionLen++] = c;
+          actionResponse[actionLen] = '\0';
+        }
+        if (c == '\n' && strstr(actionResponse, "+HTTPACTION:") != nullptr) break;
       }
-      if (actionResponse.indexOf("+HTTPACTION:") != -1) break;
+      if (strstr(actionResponse, "+HTTPACTION:") != nullptr) break;
       yield();
     }
 
-    int actionIdx = actionResponse.indexOf("+HTTPACTION:");
-    if (actionIdx != -1) {
-      int firstComma = actionResponse.indexOf(",", actionIdx);
-      int secondComma = actionResponse.indexOf(",", firstComma + 1);
-      String status = actionResponse.substring(firstComma + 1, secondComma);
-      status.trim();
-
-      if (status == "200" || status == "206") {
-        String sizeStr = actionResponse.substring(secondComma + 1);
-        sizeStr.trim();
-        receivedBytes = sizeStr.toInt();
-      } else {
-        Serial.printf("\nNetwork error at position %ld. Status: %s\n", currentPosition, status.c_str());
+    int status = 0;
+    if (parseHttpAction(actionResponse, &status, &receivedBytes)) {
+      if (status != 200 && status != 206) {
+        Serial.printf("\nNetwork error at position %ld. Status: %d\n", currentPosition, status);
         Update.abort();
         return;
       }
@@ -878,25 +974,25 @@ void downloadNewVersion() {
       break;
     }
 
-    String payload = sendATHTTPREAD(String(targetBytesThisChunk), TO_CELL);
-    if (payload.length() == 0) {
+    size_t payloadLen = sendATHTTPREAD((int)targetBytesThisChunk, payload, sizeof(payload), TO_CELL);
+    if (payloadLen == 0) {
       Serial.println("Error: HTTPREAD returned no data.");
       Update.abort();
       return;
     }
 
-    int bytesToWrite = payload.length();
+    long bytesToWrite = (long)payloadLen;
     if (bytesToWrite > (firmwareSize - currentPosition)) {
       bytesToWrite = firmwareSize - currentPosition;
     }
 
-    int bytesWritten = 0;
-    for (int i = 0; i < bytesToWrite; i++) {
-      uint8_t b = (uint8_t)payload.charAt(i);
-      Update.write(&b, 1);
-      bytesWritten++;
-      currentPosition++;
+    size_t bytesWritten = Update.write((uint8_t*)payload, (size_t)bytesToWrite);
+    if ((long)bytesWritten != bytesToWrite) {
+      Serial.println("Error: Update.write failed.");
+      Update.abort();
+      return;
     }
+    currentPosition += bytesToWrite;
 
     Serial.printf("Verified Download Progress: %.2f%% (%ld / %ld bytes flashed)\n",
                   ((float)currentPosition / firmwareSize) * 100, currentPosition, firmwareSize);
@@ -941,8 +1037,9 @@ void setupGPS(){
 
 void fixLocation(){
   gpsStartTime = millis();
-  String response = sendAT("AT+CGNSSINFO", TO_LOCAL);
-  if (response.indexOf("ERROR") != -1){
+  char response[AT_RESP_MAX];
+  sendAT("AT+CGNSSINFO", response, sizeof(response), TO_LOCAL);
+  if (strstr(response, "ERROR") != nullptr){
     stop();
   }
   while (sendATincludes("AT+CGNSSINFO", ",,,,", TO_LOCAL)){
@@ -958,58 +1055,86 @@ void fixLocation(){
   Serial.println("GPS location fixed");
 }
 
-
 bool getGPS(){
-  gpsData = "";
-  Serial2.println("AT+CGNSSINFO");
-  waitForResponse();
-  
-  String curLine = "";
-  bool foundData = false;
+char curLine[SERIAL_LINE_MAX];
+    size_t lineIdx = 0;
+    bool foundData = false;
 
-  while (Serial2.available() > 0){
-    char c = Serial2.read();
-    Serial.write(c);
-    if (c == '\n'){
-      curLine.trim();
-      if (curLine.length() > 0 && curLine.indexOf("+CGNSSINFO:") != -1){
-        gpsData = curLine.substring(curLine.indexOf("+CGNSSINFO:") + 11);
-        gpsData.trim(); 
-        foundData = true;
-      }
-      curLine = "";
-    }
-    else if (c != '\r'){
-      curLine += c;
-    }
-    delay(1);
-  }
+    while (Serial2.available() > 0) {
+        char c = Serial2.read();
+        Serial.write(c);
 
-  if (!foundData) return false;
-  buildNmea();
-  return true;
+        if (c == '\n') {
+            if (lineIdx > 0) {
+                curLine[lineIdx] = '\0';
+
+                char* tagPtr = strstr(curLine, "+CGNSSINFO:");
+                if (tagPtr != nullptr) {
+                    char* dataStart = tagPtr + 11;
+                    size_t offset = dataStart - curLine;
+                    if (lineIdx > offset) {
+                        gpsDataLen = lineIdx - offset;
+                        if (gpsDataLen >= sizeof(gpsData)) {
+                            gpsDataLen = sizeof(gpsData) - 1;
+                        }
+                        memcpy(gpsData, dataStart, gpsDataLen);
+                        gpsData[gpsDataLen] = '\0';
+                        foundData = true;
+                    }
+                }
+            }
+            lineIdx = 0;
+        } else if (c != '\r') {
+            if (lineIdx == 0 && (c == ' ' || c == '\t')) {
+                continue;
+            }
+            if (lineIdx < sizeof(curLine) - 1) {
+                curLine[lineIdx++] = c;
+            }
+        }
+        delay(1);
+    }
+
+    if (!foundData) return false;
+    buildNmea();
+    return true;
 }
 
-void buildNmea(){
-  csvToArray(gpsData, ',', gpsFields, 18);
+void buildNmea() {
+    csvToArray(gpsData, ',', gpsFields, GPS_FIELDS_COUNT);
 
-  if (gpsFields[0] == "" || gpsFields[0] == "0" || gpsFields[5] == "" || gpsFields[7] == ""){
-    nmeaSentence = "$GPRMC,,V,,,,,,,,,,N,V"; 
-  }
-  else {
-    String lat = ddToDegMin(gpsFields[5], true);
-    String lon = ddToDegMin(gpsFields[7], false);
-    nmeaSentence = "$GPRMC," + gpsFields[10] + ",A," + lat + "," + gpsFields[6] + "," + 
-                  lon + "," + gpsFields[8] + "," + gpsFields[12] + "," + 
-                  gpsFields[13] + "," + gpsFields[9] + ",,,A,V";
-  }
-  Serial.println(nmeaSentence);
+    if (gpsFields[0][0] == '\0' || strcmp(gpsFields[0], "0") == 0 ||
+        gpsFields[5][0] == '\0' || gpsFields[7][0] == '\0') {
+        
+        int written = snprintf(nmeaSentence, sizeof(nmeaSentence), "$GPRMC,,V,,,,,,,,,,N,V");
+        nmeaLen = (written > 0) ? static_cast<size_t>(written) : 0;
+    } else {
+        char lat[16];
+        char lon[16];
+        ddToDegMin(gpsFields[5], true, lat, sizeof(lat));
+        ddToDegMin(gpsFields[7], false, lon, sizeof(lon));
+
+        int written = snprintf(nmeaSentence, sizeof(nmeaSentence),
+                               "$GPRMC,%s,A,%s,%s,%s,%s,%s,%s,%s,,,A,V",
+                               gpsFields[10], lat, gpsFields[6], lon,
+                               gpsFields[8], gpsFields[12], gpsFields[13], gpsFields[9]);
+        nmeaLen = (written > 0) ? static_cast<size_t>(written) : 0;
+    }
+
+    if (nmeaLen >= sizeof(nmeaSentence)) {
+        nmeaLen = sizeof(nmeaSentence) - 1;
+    }
+
+    Serial.println(nmeaSentence);
 }
 
-String ddToDegMin(String dd_str, bool isLatitude) {
-  if (dd_str.length() == 0) return "";
+void ddToDegMin(const char* ddStr, bool isLat, char* outBuf, size_t outSize) {
+  if (ddStr[0] == '\0') {
+    outBuf[0] = '\0';
+    return;
+  }
 
-  double dd = dd_str.toFloat();
+  double dd = atof(ddStr);
   bool negative = dd < 0.0;
   if (negative) dd = -dd;
 
@@ -1028,14 +1153,11 @@ String ddToDegMin(String dd_str, bool isLatitude) {
     }
   }
 
-  char buf[20];
-  if (isLatitude) {
-    sprintf(buf, "%02d%02d.%04ld", deg, minWhole, minFrac);
+  if (isLat) {
+    snprintf(outBuf, outSize, "%02d%02d.%04ld", deg, minWhole, minFrac);
   } else {
-    sprintf(buf, "%03d%02d.%04ld", deg, minWhole, minFrac);
+    snprintf(outBuf, outSize, "%03d%02d.%04ld", deg, minWhole, minFrac);
   }
-
-  return String(buf);
 }
 
 double calculateFlatDistance(double lat1, double lon1, double lat2, double lon2) {
@@ -1064,77 +1186,99 @@ double distanceMeters(double lat1_dm, double lon1_dm, double lat2_dm, double lon
   return calculateFlatDistance(lat1, lon1, lat2, lon2);
 }
 
-int csvToArray(String data, char separator, String* arrayOut, int maxItems) {
-  int arrayIndex = 0;
-  int fromIndex = 0;
-  int sepIndex = 0;
+// copies up to len chars of src into dst (max GPS_FIELD_MAX_LEN), skipping leading spaces
+void copyField(char* dst, const char* src, size_t len) {
+  while (len > 0 && (*src == ' ' || *src == '\t')) {
+    src++;
+    len--;
+  }
+  if (len > GPS_FIELD_MAX_LEN - 1) len = GPS_FIELD_MAX_LEN - 1;
+  memcpy(dst, src, len);
+  dst[len] = '\0';
+}
 
-  while ((sepIndex = data.indexOf(separator, fromIndex)) != -1 && arrayIndex < maxItems - 1) {
-    arrayOut[arrayIndex++] = data.substring(fromIndex, sepIndex);
-    fromIndex = sepIndex + 1;
+int csvToArray(const char* data, char separator, char arrayOut[][GPS_FIELD_MAX_LEN], int maxItems) {
+  int arrayIndex = 0;
+  const char* from = data;
+  const char* sep = nullptr;
+
+  while (arrayIndex < maxItems - 1 && (sep = strchr(from, separator)) != nullptr) {
+    copyField(arrayOut[arrayIndex++], from, (size_t)(sep - from));
+    from = sep + 1;
   }
   if (arrayIndex < maxItems) {
-    arrayOut[arrayIndex++] = data.substring(fromIndex);
+    copyField(arrayOut[arrayIndex++], from, strlen(from));
+  }
+  // clear unused slots so stale data from a previous parse can't leak through
+  for (int i = arrayIndex; i < maxItems; i++) {
+    arrayOut[i][0] = '\0';
   }
   return arrayIndex; 
 }
 
-String addChecksum(String sentence) {
-    int check = 0;
-    int startIndex = (sentence.charAt(0) == '$') ? 1 : 0;
-    
-    for (int i = startIndex; i < sentence.length(); i++) {
-        check ^= sentence.charAt(i);
+size_t appendChecksum(char* sentence, size_t currentLen, size_t maxLen) {
+    uint8_t checksum = 0;
+    size_t startIdx = (sentence[0] == '$') ? 1 : 0;
+
+    for (size_t i = startIdx; i < currentLen; i++) {
+        checksum ^= static_cast<uint8_t>(sentence[i]);
     }
-    
-    String hexCheck = String(check, HEX);
-    hexCheck.toUpperCase();
-    if (hexCheck.length() < 2) hexCheck = "0" + hexCheck;
-    
-    return sentence + "*" + hexCheck;
+
+    if (currentLen + 3 < maxLen) {
+        snprintf(sentence + currentLen, maxLen - currentLen, "*%02X", checksum);
+        return currentLen + 3; // New exact length
+    }
+    return currentLen;
+}
+
+// copies sentence into out and appends the checksum; out should be at least NMEA_MAX_LEN + 4 bytes
+size_t addChecksum(const char* sentence, char* out, size_t outSize) {
+  size_t len = snprintf(out, outSize, "%s", sentence);
+  if (len >= outSize) len = outSize - 1;
+  return appendChecksum(out, len, outSize);
 }
 
 void addNmeaToArray() {
   if (nmeaIndex >= NMEA_ARRAY_LENGTH) return;
-  //fix this
 
-  if (nmeaSentence == "$GPRMC,,V,,,,,,,,,,N,V") return;
+  if (strcmp(nmeaSentence, "$GPRMC,,V,,,,,,,,,,N,V") == 0) return;
 
   if (nmeaIndex != 0) {
-    String lastNmea = nmeaArray[nmeaIndex-1];
-    String lastNmeaArray[14];
-    csvToArray(lastNmea, ',', lastNmeaArray, 14);
+    char lastNmeaArray[14][GPS_FIELD_MAX_LEN];
+    csvToArray(nmeaArray[nmeaIndex-1], ',', lastNmeaArray, 14);
 
-    String curNmeaArray[14];
+    char curNmeaArray[14][GPS_FIELD_MAX_LEN];
     csvToArray(nmeaSentence, ',', curNmeaArray, 14);
 
-    double lastLat = lastNmeaArray[3].toDouble();
-    if (lastNmeaArray[4] == "S") lastLat = -lastLat;
-    double lastLon = lastNmeaArray[5].toDouble();
-    if (lastNmeaArray[6] == "W") lastLon = -lastLon;
-    double lastDegrees = lastNmeaArray[8].toDouble();
+    double lastLat = atof(lastNmeaArray[3]);
+    if (strcmp(lastNmeaArray[4], "S") == 0) lastLat = -lastLat;
+    double lastLon = atof(lastNmeaArray[5]);
+    if (strcmp(lastNmeaArray[6], "W") == 0) lastLon = -lastLon;
+    double lastDegrees = atof(lastNmeaArray[8]);
 
-    double curLat = curNmeaArray[3].toDouble();
-    if (curNmeaArray[4] == "S") curLat = -curLat;
-    double curLon = curNmeaArray[5].toDouble();
-    if (curNmeaArray[6] == "W") curLon = -curLon;
-    double curDegrees = curNmeaArray[8].toDouble();
+    double curLat = atof(curNmeaArray[3]);
+    if (strcmp(curNmeaArray[4], "S") == 0) curLat = -curLat;
+    double curLon = atof(curNmeaArray[5]);
+    if (strcmp(curNmeaArray[6], "W") == 0) curLon = -curLon;
+    double curDegrees = atof(curNmeaArray[8]);
 
     if (distanceMeters(lastLat, lastLon, curLat, curLon) < THRESH_DIST) return;
-    if (abs(curDegrees - lastDegrees) < THRESH_BEARING) return;
+    if (fabs(curDegrees - lastDegrees) < THRESH_BEARING) return;
   }
 
-  nmeaArray[nmeaIndex++] = nmeaSentence;
+  memcpy(nmeaArray[nmeaIndex], nmeaSentence, NMEA_MAX_LEN);
+  nmeaArrayLens[nmeaIndex++] = nmeaLen;
   Serial.print("Saved offline point. Current index: ");
   Serial.println(nmeaIndex);
 }
 
-bool CIPSEND(String payload, String channel){
+bool CIPSEND(const char* payload, size_t payloadLen, const char* channel){
   while (Serial2.available()){
     Serial.write(Serial2.read()); 
   }   
   
-  String sendCmd = "AT+CIPSEND=" + channel + "," + String(payload.length());
+  char sendCmd[48];
+  snprintf(sendCmd, sizeof(sendCmd), "AT+CIPSEND=%s,%u", channel, (unsigned)payloadLen);
   unsigned long startAll = millis();
   int tries = 0;
   bool dataSent = false;
@@ -1144,27 +1288,28 @@ bool CIPSEND(String payload, String channel){
       Serial.write(Serial2.read());
     }
     Serial2.println(sendCmd);
-    String curLine = "";
+    char curLine[SERIAL_LINE_MAX];
+    size_t lineLen = 0;
     while ((millis() - startAll) < TO_SOCKET/3) {
       while (Serial2.available() > 0) {
         char c = Serial2.read();
         Serial.write(c);
 
         if (c == '>') {
-          Serial2.print(payload);
+          Serial2.write((const uint8_t*)payload, payloadLen);
           dataSent = true;
-          curLine = "";
+          lineLen = 0;
           break;
         }
         else if (c == '\n') {
-          curLine.trim();
-          if (curLine.length() > 0 && curLine.indexOf("+CIPERROR:") != -1) {
+          curLine[lineLen] = '\0';
+          if (trimLine(curLine) > 0 && strstr(curLine, "+CIPERROR:") != nullptr) {
               break;
           }
-          curLine = "";
+          lineLen = 0;
         }
         else if (c != '\r') {
-          curLine += c;
+          if (lineLen < sizeof(curLine) - 1) curLine[lineLen++] = c;
         }
       }
       if (dataSent) break;
@@ -1172,40 +1317,53 @@ bool CIPSEND(String payload, String channel){
     }
 
     if (!dataSent) {
-      sendAT("AT+CIPCLOSE=" + channel, TO_LOCAL); 
+      char closeCmd[32];
+      snprintf(closeCmd, sizeof(closeCmd), "AT+CIPCLOSE=%s", channel);
+      sendAT(closeCmd, TO_LOCAL); 
       tries++;
       delay(200);
     }
   }
 
-  String curLine = "";
+  char ipClose[24];
+  snprintf(ipClose, sizeof(ipClose), "+IPCLOSE: %s,1", channel);
+  char curLine[SERIAL_LINE_MAX];
+  size_t lineLen = 0;
   bool remoteClosed = false;
   unsigned long waitAckStart = millis();
-  String serverResponse = ""; 
+  char serverResponse[SERIAL_LINE_MAX];
+  size_t respLen = 0;
+  serverResponse[0] = '\0';
 
   while ((millis() - waitAckStart) < 5000) { 
     while (Serial2.available() > 0) {
       char c = Serial2.read();
       Serial.write(c);
       if (c == '\n') {
-        curLine.trim();
-        if (curLine.length() > 0) {
-          serverResponse += curLine + "\n";
-          if (curLine.indexOf("+IPCLOSE: " + channel + ",1") != -1) {
+        curLine[lineLen] = '\0';
+        size_t n = trimLine(curLine);
+        if (n > 0) {
+          if (respLen + n + 2 <= sizeof(serverResponse)) {
+            memcpy(serverResponse + respLen, curLine, n);
+            respLen += n;
+            serverResponse[respLen++] = '\n';
+            serverResponse[respLen] = '\0';
+          }
+          if (strstr(curLine, ipClose) != nullptr) {
             remoteClosed = true;
             break;
           }
         }
-        curLine = "";
+        lineLen = 0;
       } else if (c != '\r') {
-        curLine += c;
+        if (lineLen < sizeof(curLine) - 1) curLine[lineLen++] = c;
       }
     }
     if (remoteClosed) break;
     yield();
   }
   
-  if (channel == locChannel && serverResponse.indexOf("000,") != -1 && serverResponse.indexOf("999,Error en el formato de coordenadas") != -1) {
+  if (strcmp(channel, locChannel) == 0 && strstr(serverResponse, "000,") != nullptr && strstr(serverResponse, "999,Error en el formato de coordenadas") != nullptr) {
     return false; 
   }
 
@@ -1221,9 +1379,14 @@ void sendNmeaSentence(){
     return;
   }
 
-  String payload = ">IU=" + DEVICE_ID + ",+QGPSGNMEA: " + addChecksum(nmeaSentence) + "<\r\n";
+  char sentenceWithChecksum[NMEA_MAX_LEN + 4];
+  addChecksum(nmeaSentence, sentenceWithChecksum, sizeof(sentenceWithChecksum));
+
+  char payload[PAYLOAD_MAX_LEN];
+  size_t payloadLen = snprintf(payload, sizeof(payload), ">IU=%s,+QGPSGNMEA: %s<\r\n", DEVICE_ID, sentenceWithChecksum);
+  if (payloadLen >= sizeof(payload)) payloadLen = sizeof(payload) - 1;
   
-  if (!CIPSEND(payload, locChannel)) {
+  if (!CIPSEND(payload, payloadLen, locChannel)) {
     Serial.println("[SEND] CIPSEND failed! Flagging network as down.");
     networkDown = true;
     addNmeaToArray();
@@ -1242,31 +1405,35 @@ void sendOldNmeaToSocket(){
   int itemsToSend = (nmeaIndex < PACKAGE_SIZE) ? nmeaIndex : PACKAGE_SIZE;
   if (itemsToSend == 0) return; 
 
-  String json = "[";
+  static char payload[PACKAGE_SIZE * (NMEA_MAX_LEN + 8) + 40];
+  size_t len = snprintf(payload, sizeof(payload), ">IH=%s,[", DEVICE_ID);
+  size_t headerLen = len;
+
+  char sentenceWithChecksum[NMEA_MAX_LEN + 4];
   for (int i = 0; i < itemsToSend; i++) {
-    if (nmeaArray[i] != "") {
-      json += "{" + addChecksum(nmeaArray[i]) + "},";
+    if (nmeaArray[i][0] != '\0') {
+      addChecksum(nmeaArray[i], sentenceWithChecksum, sizeof(sentenceWithChecksum));
+      len += snprintf(payload + len, sizeof(payload) - len, "{%s},", sentenceWithChecksum);
     }
   }
 
-  if (json.endsWith(",")) {
-    json.remove(json.length() - 1);
+  if (len > headerLen && payload[len - 1] == ',') {
+    len--;
   }
-  json += "]";
+  len += snprintf(payload + len, sizeof(payload) - len, "]<\r\n");
 
-  String payload = ">IH=" + DEVICE_ID + "," + json + "<\r\n";
-
-  if (CIPSEND(payload, locChannel)) {    
+  if (CIPSEND(payload, len, locChannel)) {    
     for (int i = 0; i < itemsToSend; i++) {
-      nmeaArray[i] = ""; 
+      nmeaArray[i][0] = '\0'; 
     }
 
     int writeIndex = 0;
     for (int i = 0; i < nmeaIndex; i++) {
-      if (nmeaArray[i] != "") {
+      if (nmeaArray[i][0] != '\0') {
         if (writeIndex != i) {
-          nmeaArray[writeIndex] = nmeaArray[i];
-          nmeaArray[i] = ""; 
+          memcpy(nmeaArray[writeIndex], nmeaArray[i], NMEA_MAX_LEN);
+          nmeaArrayLens[writeIndex] = nmeaArrayLens[i];
+          nmeaArray[i][0] = '\0'; 
         }
         writeIndex++;
       }
@@ -1299,9 +1466,6 @@ uint16_t INA219_readRegister(uint8_t reg) {
 }
 
 void setupINA219() {
-  // Config value calculated from Python: 
-  // (RANGE_16V << 13) | (DIV_2_80MV << 11) | (ADCRES_12BIT_32S << 7) | (ADCRES_12BIT_32S << 3) | SANDBVOLT_CONTINUOUS
-  // 0x0000 | 0x0800 | 0x0680 | 0x0068 | 0x0007 = 0x0EEF
   uint16_t config = 0x0EEF; 
   
   INA219_writeRegister(_REG_CALIBRATION, INA219_CAL_VALUE);
@@ -1315,50 +1479,9 @@ float INA219_getBusVoltage_V() {
   return (int16_t)(value >> 3) * 0.004;
 }
 
-float INA219_getShuntVoltage_mV() {
-  INA219_writeRegister(_REG_CALIBRATION, INA219_CAL_VALUE);
-  int16_t value = (int16_t)INA219_readRegister(_REG_SHUNTVOLTAGE);
-  return value * 0.01;
-}
-
 float INA219_getCurrent_mA() {
   int16_t value = (int16_t)INA219_readRegister(_REG_CURRENT);
   return value * INA219_CURRENT_LSB;
-}
-
-float INA219_getPower_W() {
-  INA219_writeRegister(_REG_CALIBRATION, INA219_CAL_VALUE);
-  int16_t value = (int16_t)INA219_readRegister(_REG_POWER);
-  return value * INA219_POWER_LSB;
-}
-
-void checkPowerStatus() {
-  float bus_voltage = INA219_getBusVoltage_V();
-  float shunt_voltage = INA219_getShuntVoltage_mV() / 1000.0;
-  float current = -INA219_getCurrent_mA();
-  float power = INA219_getPower_W();
-  
-  // Calculate battery percentage based on a 3.0V to 4.2V scale (1.2V span)
-  float p = (bus_voltage - 3.0) / 1.2 * 100.0;
-  if (p > 100.0) p = 100.0;
-  if (p < 0.0) p = 0.0;
-
-  Serial.print("Load Voltage:  ");
-  Serial.print(bus_voltage, 3);
-  Serial.println(" V");
-
-  Serial.print("Current:       ");
-  Serial.print(current / 1000.0, 3);
-  Serial.println(" A");
-
-  Serial.print("Power:         ");
-  Serial.print(power, 3);
-  Serial.println(" W");
-
-  Serial.print("Percent:       ");
-  Serial.print(p, 1);
-  Serial.println("%");
-
 }
 
 bool isActive(){
