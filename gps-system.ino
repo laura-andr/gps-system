@@ -190,7 +190,7 @@ void setup() {
   sendAT("AT+CRESET", TO_LOCAL);
   delay(1000);
   sendAT("AT+IPR=115200", TO_LOCAL);
-  if (isActive() || bootCount+1 == 2){
+  if (true || bootCount+1 == 2){
     setupGPS();
     setupPDP();
     fixLocation();
@@ -202,7 +202,7 @@ void setup() {
 }
 
 void loop() {
-  if (isActive()){
+  if (true){
     if(millis() - lastLocUpdate >= (ACTIVE_GPS_INTERVAL * 1000)){
       lastLocUpdate = millis();
       if (getGPS()){
